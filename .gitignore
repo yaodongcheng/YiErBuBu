@@ -1,0 +1,16 @@
+# Node
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 构建产物（由源码生成的单文件版本，保留 index.src.html 作为源）
+*.min.js
+
+# IDE
+.vscode/
+.idea/

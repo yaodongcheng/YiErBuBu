@@ -1,0 +1,1209 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#BFE7FF">
+<title>一二布布 · 找回一二</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  html,body { width:100%; height:100%; overflow:hidden; background:#8fd0ee; }
+  body { position:fixed; inset:0; overscroll-behavior:none; font-family:"PingFang SC","Microsoft YaHei",sans-serif; }
+  #game { display:block; width:100%; height:100%; touch-action:none; user-select:none; -webkit-user-select:none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+(function () {
+'use strict';
+
+/* ================= 基础 ================= */
+var canvas = document.getElementById('game');
+var ctx = canvas.getContext('2d');
+
+var W = 0, H = 0, DPR = 1, S = 1;
+var SURFACE = 150, pivotX = 0, pivotY = 0, charX = 0, charY = 0;
+
+function layout() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S = Math.max(0.72, Math.min(1.5, Math.min(W / 430, H / 900)));
+  SURFACE = Math.round(96 * S + 58);
+  pivotX = Math.round(W / 2);
+  pivotY = SURFACE - 8;
+  charX = pivotX;        // 布布站在发射钩锁的绞盘处
+  charY = SURFACE + 4;
+}
+window.addEventListener('resize', layout);
+layout();
+
+function clamp(v, a, b) { return v < a ? a : v > b ? b : v; }
+function lerp(a, b, t) { return a + (b - a) * t; }
+function rnd(seed) { var x = Math.sin(seed * 127.1 + 311.7) * 43758.5453; return x - Math.floor(x); }
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = a + 0x6D2B79F5 | 0;
+    var t = Math.imul(a ^ a >>> 15, 1 | a);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+    return ((t ^ t >>> 14) >>> 0) / 4294967296;
+  };
+}
+
+/* ================= 资源 ================= */
+var ASSETS = { /*__ASSETS__*/ };
+var SPR = {}; // pack -> [Image]
+
+/* ================= 音频引擎 ================= */
+var audio = { on: true, ctx: null, master: null, bufs: {}, loaded: 0, total: 0, timer: null, mi: 0, next: 0, ready: false };
+var NOTE = {
+  C3:130.81, D3:146.83, E3:164.81, F3:174.61, G3:196.00, A3:220.00, B3:246.94,
+  C4:261.63, D4:293.66, E4:329.63, F4:349.23, G4:392.00, A4:440.00, B4:493.88,
+  C5:523.25, D5:587.33, E5:659.25, F5:698.46, G5:783.99, A5:880.00, B5:987.77,
+  C6:1046.50, D6:1174.66, E6:1318.51, G6:1567.98
+};
+var SONG = ['C5',null,'E5','G5',null,'A5','G5','E5','C5',null,'E5','G5',null,'A5','G5','C5',
+            'D5','E5','D5','C5',null,'A4','C5',null,'D5',null,'E5','D5','C5',null,null,null];
+var BASS = ['C3',null,null,null,'C3',null,null,null,'F3',null,null,null,'G3',null,null,null];
+
+function loadDone() {
+  audio.loaded++;
+  if (audio.loaded >= audio.total) audio.ready = true;
+}
+function loadAssets() {
+  var total = 0;
+  Object.keys(ASSETS).forEach(function (k) { total += (k.indexOf('spr_') === 0 ? ASSETS[k].length : 1); });
+  audio.total = total;
+  Object.keys(ASSETS).forEach(function (k) {
+    if (k.indexOf('spr_') === 0) {
+      var pack = k.slice(4);
+      SPR[pack] = [];
+      ASSETS[k].forEach(function (uri) {
+        var img = new Image();
+        img.onload = loadDone;
+        img.onerror = loadDone;
+        img.src = uri;
+        SPR[pack].push(img);
+      });
+    } else {
+      fetch(ASSETS[k]).then(function (r) { return r.arrayBuffer(); }).then(function (ab) {
+        return audio.ctx.decodeAudioData(ab);
+      }).then(function (buf) { audio.bufs[k] = buf; }).catch(function () {}).then(loadDone);
+    }
+  });
+}
+function ensureAudio() {
+  if (!audio.ctx) {
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      audio.ctx = new AC();
+      audio.master = audio.ctx.createGain();
+      audio.master.gain.value = 0.85;
+      audio.master.connect(audio.ctx.destination);
+      loadAssets();
+    } catch (e) { audio.ctx = null; }
+  }
+  if (audio.ctx && audio.ctx.state === 'suspended') audio.ctx.resume();
+}
+function play(name, vol) {
+  if (!audio.on || !audio.ctx || !audio.ready) return;
+  var buf = audio.bufs[name];
+  if (!buf) return;
+  try {
+    var src = audio.ctx.createBufferSource();
+    src.buffer = buf;
+    var g = audio.ctx.createGain();
+    g.gain.value = vol == null ? 0.7 : vol;
+    src.connect(g); g.connect(audio.master);
+    src.start();
+  } catch (e) {}
+}
+function sfx(name, vol) { play(name, vol); }
+function tone(freq, dur, type, vol, delay, slide) {
+  if (!audio.on || !audio.ctx) return;
+  var t0 = audio.ctx.currentTime + (delay || 0);
+  var o = audio.ctx.createOscillator();
+  var g = audio.ctx.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(freq, t0);
+  if (slide) o.frequency.exponentialRampToValueAtTime(Math.max(30, slide), t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol || 0.25, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(audio.master);
+  o.start(t0); o.stop(t0 + dur + 0.03);
+}
+function playStep(i, t) {
+  var now = audio.ctx.currentTime;
+  var dl = Math.max(0, t - now);
+  var n = SONG[i % SONG.length];
+  if (n) tone(NOTE[n], 0.17, 'sine', 0.05, dl);
+  var b = BASS[Math.floor(i / 8) % BASS.length];
+  if (i % 8 === 0 && b) tone(NOTE[b], 0.4, 'triangle', 0.045, dl);
+}
+function startMusic() {
+  if (audio.timer || !audio.ctx) return;
+  audio.next = audio.ctx.currentTime + 0.12;
+  audio.mi = 0;
+  audio.timer = setInterval(function () {
+    if (!audio.on) return;
+    while (audio.next < audio.ctx.currentTime + 0.5) { playStep(audio.mi, audio.next); audio.next += 0.18; audio.mi++; }
+  }, 120);
+}
+function stopMusic() {
+  if (audio.timer) { clearInterval(audio.timer); audio.timer = null; }
+}
+
+/* ================= 关卡配置 ================= */
+var LEVELS = [
+  { depth: 1500, target: 300, time: 55,  title: '第 1 层 · 小饼干', story: '布布把一二弄丢啦！一二掉进了地洞最深处……往下挖，把一二找回来！' },
+  { depth: 2200, target: 650, time: 65,  title: '第 2 层 · 越来越深', story: '洞里越来越深……别怕，一二就在最下面等着你！' },
+  { depth: 3000, target: 1100, time: 75, title: '第 3 层 · 星星的洞', story: '星星的光越来越亮，一二一定就在下面！' },
+  { depth: 4200, target: 0, time: 140,   title: '最后 · 找到一二！', story: '看到一二啦！小心石头，快把它勾上来！' }
+];
+var ITEM_R = { coin: 14, diamond: 16, heart: 15, cookie: 15, flower: 16, rock: 18, yiyi: 30 };
+var ITEM_VAL = { coin: 30, diamond: 150, cookie: 60, flower: 50, heart: 0, rock: 0, yiyi: 0 };
+var ITEM_W = { coin: 1.0, diamond: 1.8, cookie: 1.1, flower: 1.05, heart: 1.15, rock: 2.6, yiyi: 1.0 };
+
+/* ================= 游戏状态 ================= */
+var game = {
+  scene: 'menu', level: 0, score: 0, lives: 3, time: 0,
+  paused: false, camY: 0, maxCam: 0,
+  hook: null, items: [], floaters: [], parts: [],
+  bannerT: 0, bubbleT: 0, bubble: '', t: 0, seed: 1,
+  failReason: '', flAnim: null,
+  yiyiBubble: '', yiyiBubbleT: 0, yiyiT: 0
+};
+var input = { left: false, right: false };
+var mouse = { x: 0, y: 0, active: false };
+
+function newHook() {
+  return { angle: 0, steer: 0, len: 0, state: 'swing', dropped: false, dropAngle: 0, item: null };
+}
+function hookWorld(h) {
+  var a = h.dropped ? h.dropAngle : h.angle;
+  return { x: pivotX + Math.sin(a) * h.len, y: pivotY + Math.cos(a) * h.len };
+}
+// 鼠标精确瞄准角（与放钩实际方向一致）
+function targetAim() {
+  if (!mouse.active) return null;
+  return clamp(Math.atan2(mouse.x - pivotX, mouse.y - pivotY), -0.92, 0.92);
+}
+function dropNow(h) {
+  var ta = targetAim();
+  h.dropAngle = (ta != null) ? ta : h.angle;
+  h.angle = h.dropAngle;
+  h.dropped = true;
+  h.len = 0;
+  h.state = 'drop';
+  sfx('sfx_drop', 0.6);
+}
+function releaseRock(h) {
+  if (h.item && h.item.type === 'rock') {
+    h.item.fall = true; h.item.vy = 60; h.item = null; h.state = 'pull';
+    sfx('sfx_rock', 0.4);
+  }
+}
+function charDropSpeed() { return 360; }
+function charPullBase() { return 285; }
+
+function genLevel() {
+  var L = LEVELS[game.level];
+  var items = [];
+  var rr = mulberry32(game.seed + game.level * 977);
+  function place(type, x, y) { items.push({ type: type, x: x, y: y, r: ITEM_R[type], t: rr() * 6, fall: false, vy: 0, gone: false }); }
+  function okSpot(x, y) {
+    for (var i = 0; i < items.length; i++) { var d = Math.hypot(items[i].x - x, items[i].y - y); if (d < 52) return false; }
+    return x > 60 && x < W - 60 && y > 240 && y < L.depth - 120;
+  }
+  function randSpot() {
+    for (var k = 0; k < 40; k++) {
+      var x = 70 + rr() * (W - 140);
+      var y = 280 + rr() * (L.depth - 420);
+      if (okSpot(x, y)) return { x: x, y: y };
+    }
+    return { x: W / 2, y: L.depth / 2 };
+  }
+  if (game.level === 3) {
+    var doll = { x: pivotX, y: L.depth - 260 };
+    place('yiyi', doll.x, doll.y);
+    for (var a = 0; a < 8; a++) {
+      var ang = a / 8 * Math.PI * 2;
+      var rx = doll.x + Math.cos(ang) * 150;
+      var ry = doll.y + Math.sin(ang) * 130;
+      if (Math.sin(ang) < -0.2) continue;
+      if (rx > 50 && rx < W - 50) place('rock', rx, ry);
+    }
+    for (var c = 0; c < 5; c++) { var s = randSpot(); place('coin', s.x, s.y); }
+    for (var h = 0; h < 2; h++) { var s2 = randSpot(); place('heart', s2.x, s2.y); }
+    for (var g = 0; g < 3; g++) { var s3 = randSpot(); place('diamond', s3.x, s3.y); }
+  } else {
+    var coins = 9 + Math.floor(rr() * 5), toys = 3 + Math.floor(rr() * 3), gems = 2 + Math.floor(rr() * 2);
+    var hearts = 1 + Math.floor(rr() * 2), rocks = 9 + Math.floor(rr() * 6);
+    for (var i = 0; i < coins; i++) { var s = randSpot(); place('coin', s.x, s.y); }
+    for (var j = 0; j < toys; j++) { var s = randSpot(); place((rr() > 0.5 ? 'cookie' : 'flower'), s.x, s.y); }
+    for (var k = 0; k < gems; k++) { var s = randSpot(); place('diamond', s.x, s.y); }
+    for (var m = 0; m < hearts; m++) { var s = randSpot(); place('heart', s.x, s.y); }
+    for (var n = 0; n < rocks; n++) { var s = randSpot(); place('rock', s.x, s.y); }
+  }
+  return items;
+}
+
+function startLevel() {
+  var L = LEVELS[game.level];
+  game.score = 0;
+  game.time = L.time;
+  game.hook = newHook();
+  game.items = genLevel();
+  game.camY = 0;
+  game.maxCam = Math.max(0, L.depth - (H - pivotY));
+  game.floaters = []; game.parts = []; game.flAnim = null;
+  game.bannerT = 3.0;
+  game.bubbleT = 0;
+  stopMusic();
+}
+function showBubble(txt) { game.bubble = txt; game.bubbleT = 2.2; }
+function addFloater(x, y, txt, color) { game.floaters.push({ x: x, y: y, txt: txt, color: color || '#fff', t: 0, life: 1.1 }); }
+function burst(x, y, color, n, type) {
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 180;
+    game.parts.push({ x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 60, t: 0, life: 0.9 + Math.random() * 0.5, color: color, type: type || 'dot' });
+  }
+}
+
+/* ================= 绘制工具 ================= */
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function text(str, x, y, size, fill, align, weight, stroke) {
+  ctx.font = (weight ? weight + ' ' : '') + size + 'px "PingFang SC","Microsoft YaHei",sans-serif';
+  ctx.textAlign = align || 'center';
+  ctx.textBaseline = 'middle';
+  if (stroke) { ctx.lineWidth = size * 0.16; ctx.strokeStyle = stroke; ctx.strokeText(str, x, y); }
+  ctx.fillStyle = fill;
+  ctx.fillText(str, x, y);
+}
+function starPath(cx, cy, rOut, rIn, points) {
+  ctx.beginPath();
+  for (var i = 0; i < points * 2; i++) {
+    var r = i % 2 === 0 ? rOut : rIn;
+    var a = (i / (points * 2)) * Math.PI * 2 - Math.PI / 2;
+    var px = cx + Math.cos(a) * r, py = cy + Math.sin(a) * r;
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  }
+  ctx.closePath();
+}
+function ellipse(cx, cy, rx, ry, rot) { ctx.beginPath(); ctx.ellipse(cx, cy, rx, ry, rot || 0, 0, Math.PI * 2); }
+function heartPath(cx, cy, r) {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + r * 1.15);
+  ctx.bezierCurveTo(cx - r * 1.5, cy - r * 0.1, cx - r * 0.7, cy - r * 1.2, cx, cy - r * 0.35);
+  ctx.bezierCurveTo(cx + r * 0.7, cy - r * 1.2, cx + r * 1.5, cy - r * 0.1, cx, cy + r * 1.15);
+  ctx.closePath();
+}
+
+/* ================= 真实角色帧绘制 ================= */
+// 帧图 168x181（RGBA 透明底），fps 按 meta 8
+function drawAnim(pack, x, y, w, h, t, fps, flip) {
+  var fr = SPR[pack];
+  if (!fr || !fr.length) return;
+  var idx = Math.floor(t * (fps || 8)) % fr.length;
+  var img = fr[idx];
+  if (!img || !img.complete) return;
+  ctx.save();
+  if (flip) { ctx.translate(x + w, 0); ctx.scale(-1, 1); x = 0; }
+  ctx.drawImage(img, x, y, w, h);
+  ctx.restore();
+}
+// 角色（脚部锚点）
+function drawSpriteChar(id, cx, by, s, t, mood) {
+  var pack = (id === 0 ? 'bubu_idle' : 'yier_idle');
+  if (mood === 'sad') pack = (id === 0 ? 'bubu_sad' : 'yier_sad');
+  var w = 100 * S * s;
+  var h = w * (181 / 168);
+  var bob = Math.sin(t * 1.6 + id) * 3 * S;
+  drawAnim(pack, cx - w / 2, by - h + bob, w, h, t, 8);
+}
+function drawSpriteYiyi(cx, by, s, t) {
+  var w = 118 * S * s;
+  var h = w * (181 / 168);
+  var bob = Math.sin(t * 1.8) * 4 * S;
+  // 地底柔光
+  ctx.fillStyle = 'rgba(255,220,120,0.28)';
+  ellipse(cx, by - h * 0.45, w * 0.7, w * 0.4, 0); ctx.fill();
+  ctx.fillStyle = '#F5B22E';
+  starPath(cx, by - h - 14 * S, 10 * S, 4 * S, 5); ctx.fill();
+  drawAnim('yier_wait', cx - w / 2, by - h + bob, w, h, t, 8);
+  // 心跳泡泡（让玩家一眼发现它）
+  var hp = 0.5 + 0.5 * Math.sin(t * 3);
+  ctx.fillStyle = 'rgba(255,120,150,' + (0.35 + hp * 0.4).toFixed(3) + ')';
+  heartPath(cx, by - h - 22 * S - hp * 6 * S, 6 * S); ctx.fill();
+  // 头顶小泡泡：等着被勾上
+  if (game.yiyiBubbleT > 0 && game.yiyiBubble) {
+    var a = Math.min(1, game.yiyiBubbleT);
+    ctx.globalAlpha = a;
+    var bw = Math.min(150 * S, W * 0.4);
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.strokeStyle = 'rgba(0,0,0,0.15)'; ctx.lineWidth = 2;
+    rr(cx - bw / 2, by - h - 52 * S, bw, 30 * S, 14 * S); ctx.fill(); ctx.stroke();
+    text(game.yiyiBubble, cx, by - h - 37 * S, 11.5 * S, '#4A3A3A');
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ===== 道具绘制 ===== */
+function drawItem(it, sx, sy, t) {
+  var bob = Math.sin(t * 2 + it.x * 0.05) * 4 * S;
+  sy += bob;
+  var s = S;
+  switch (it.type) {
+    case 'coin':
+      ctx.fillStyle = '#F5C518'; ctx.strokeStyle = '#C8861A'; ctx.lineWidth = 2.5 * s;
+      ellipse(sx, sy, 13 * s, 13 * s, 0); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#FFE27A';
+      ellipse(sx - 4 * s, sy - 4 * s, 4 * s, 3 * s, -0.5); ctx.fill();
+      starPath(sx, sy + 1 * s, 6 * s, 2.6 * s, 5); ctx.fillStyle = '#C8861A'; ctx.fill();
+      break;
+    case 'diamond':
+      ctx.save(); ctx.translate(sx, sy); ctx.rotate(Math.sin(t * 1.5) * 0.2);
+      ctx.fillStyle = '#5EDCD0'; ctx.strokeStyle = '#2FA69B'; ctx.lineWidth = 2.5 * s;
+      ctx.beginPath();
+      ctx.moveTo(0, -16 * s); ctx.lineTo(13 * s, -4 * s); ctx.lineTo(9 * s, 12 * s);
+      ctx.lineTo(0, 17 * s); ctx.lineTo(-9 * s, 12 * s); ctx.lineTo(-13 * s, -4 * s);
+      ctx.closePath(); ctx.fill(); ctx.stroke();
+      ctx.strokeStyle = '#C9FFF9'; ctx.lineWidth = 2 * s;
+      ctx.beginPath(); ctx.moveTo(0, -16 * s); ctx.lineTo(0, 17 * s); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-13 * s, -4 * s); ctx.lineTo(13 * s, -4 * s); ctx.stroke();
+      ctx.restore();
+      break;
+    case 'heart':
+      ctx.fillStyle = '#F2788F'; ctx.strokeStyle = '#D0526B'; ctx.lineWidth = 2.5 * s;
+      heartPath(sx, sy, 13 * s); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = 'rgba(255,255,255,0.6)';
+      ellipse(sx - 4 * s, sy - 5 * s, 3 * s, 2.2 * s, -0.5); ctx.fill();
+      break;
+    case 'cookie':
+      ctx.fillStyle = '#E3A861'; ctx.strokeStyle = '#B57B34'; ctx.lineWidth = 2.5 * s;
+      ellipse(sx, sy, 14 * s, 14 * s, 0); ctx.fill(); ctx.stroke();
+      ctx.fillStyle = '#7A4A12';
+      ellipse(sx - 5 * s, sy - 4 * s, 2.4 * s, 2.4 * s, 0); ctx.fill();
+      ellipse(sx + 4 * s, sy - 6 * s, 2.4 * s, 2.4 * s, 0); ctx.fill();
+      ellipse(sx + 1 * s, sy + 5 * s, 2.4 * s, 2.4 * s, 0); ctx.fill();
+      ellipse(sx + 6 * s, sy + 1 * s, 2 * s, 2 * s, 0); ctx.fill();
+      break;
+    case 'flower':
+      ctx.fillStyle = '#FFFFFF'; ctx.strokeStyle = '#C9A05A'; ctx.lineWidth = 1.5 * s;
+      for (var p = 0; p < 6; p++) {
+        var a = p / 6 * Math.PI * 2;
+        ellipse(sx + Math.cos(a) * 9 * s, sy + Math.sin(a) * 9 * s, 5 * s, 6 * s, a);
+        ctx.fill(); ctx.stroke();
+      }
+      ctx.fillStyle = '#FFC53D'; ctx.strokeStyle = '#C8861A'; ctx.lineWidth = 1.5 * s;
+      ellipse(sx, sy, 6 * s, 6 * s, 0); ctx.fill(); ctx.stroke();
+      break;
+    case 'rock':
+      drawRock(sx, sy, it.seed || 0, s);
+      break;
+    case 'yiyi':
+      drawSpriteYiyi(sx, sy, S, t);
+      break;
+  }
+}
+function drawRock(sx, sy, seed, s) {
+  var pts = [[-16,-10],[2,-16],[15,-8],[17,6],[6,15],[-12,12],[-17,0]];
+  ctx.fillStyle = '#9C8B7A'; ctx.strokeStyle = '#6E5F50'; ctx.lineWidth = 2.5 * s;
+  ctx.beginPath();
+  for (var i = 0; i < pts.length; i++) {
+    var x = sx + pts[i][0] * s + (seed ? (i * 1.3) * s : 0);
+    var y = sy + pts[i][1] * s;
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,0.28)'; ctx.lineWidth = 1.5 * s;
+  ctx.beginPath(); ctx.moveTo(sx - 4 * s, sy - 6 * s); ctx.lineTo(sx + 3 * s, sy - 1 * s); ctx.stroke();
+}
+
+/* ================= 场景绘制 ================= */
+function drawSky() {
+  var g = ctx.createLinearGradient(0, 0, 0, SURFACE);
+  g.addColorStop(0, '#9ADBF5'); g.addColorStop(1, '#EAF9FF');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, SURFACE);
+  ctx.fillStyle = 'rgba(255,224,120,0.9)';
+  ellipse(W * 0.85, 60, 34 * S, 34 * S, 0); ctx.fill();
+  ctx.fillStyle = 'rgba(255,240,180,0.8)';
+  ellipse(W * 0.85, 60, 24 * S, 24 * S, 0); ctx.fill();
+  cloud(W * 0.18, 52, 0.9);
+  cloud(W * 0.6, 96, 0.65);
+  cloud(W * 0.32, 128, 0.5);
+}
+function cloud(x, y, k) {
+  ctx.fillStyle = 'rgba(255,255,255,0.85)';
+  ellipse(x, y, 30 * S * k, 13 * S * k, 0); ctx.fill();
+  ellipse(x + 24 * S * k, y + 4 * S * k, 22 * S * k, 11 * S * k, 0); ctx.fill();
+  ellipse(x - 24 * S * k, y + 5 * S * k, 20 * S * k, 10 * S * k, 0); ctx.fill();
+}
+function depthColor(frac) {
+  var stops = [[233,205,160],[199,154,104],[155,107,76],[110,74,90],[74,58,120]];
+  var f = clamp(frac, 0, 0.999) * (stops.length - 1);
+  var i = Math.floor(f); var tt = f - i;
+  var a = stops[i], b = stops[i + 1];
+  return 'rgb(' + Math.round(lerp(a[0], b[0], tt)) + ',' + Math.round(lerp(a[1], b[1], tt)) + ',' + Math.round(lerp(a[2], b[2], tt)) + ')';
+}
+function drawMine(cam) {
+  var y0 = SURFACE, y1 = H;
+  var g = ctx.createLinearGradient(0, y0, 0, y1);
+  var n = 12;
+  for (var i = 0; i <= n; i++) {
+    var worldY = cam + (y0 + (y1 - y0) * i / n - pivotY);
+    g.addColorStop(i / n, depthColor(worldY / LEVELS[game.level].depth));
+  }
+  ctx.fillStyle = g;
+  ctx.fillRect(0, y0, W, y1 - y0);
+  var L = LEVELS[game.level];
+  ctx.lineWidth = 1.2 * S;
+  for (var ry = Math.floor((cam - 80) / 130); ry < (cam + H) / 130; ry++) {
+    var wy = ry * 130 + 60;
+    var fx = rnd(ry * 13 + game.seed) * 1.2;
+    ctx.strokeStyle = 'rgba(0,0,0,0.10)';
+    ctx.beginPath();
+    for (var xi = -10; xi <= W + 10; xi += 24) {
+      var yy = y0 + (wy - cam) + Math.sin(xi * 0.03 + fx * 8) * 5;
+      if (xi === -10) ctx.moveTo(xi, yy); else ctx.lineTo(xi, yy);
+    }
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,0.08)';
+    for (var k = 0; k < 3; k++) {
+      var px = rnd(ry * 53 + k * 7 + game.seed * 3) * W;
+      var py = y0 + (wy + k * 40 - cam);
+      ellipse(px, py, 3 * S, 2 * S, 0); ctx.fill();
+    }
+  }
+  var deepStart = L.depth * 0.62;
+  for (var i2 = 0; i2 < 26; i2++) {
+    var dy = deepStart + i2 * 55;
+    var yy = y0 + (dy - cam);
+    if (yy < y0 || yy > H) continue;
+    var tw = 0.5 + 0.5 * Math.sin(game.t * 2 + i2 * 2.7);
+    ctx.fillStyle = 'rgba(255,255,230,' + (0.25 + tw * 0.45) + ')';
+    ellipse(rnd(i2 * 7.7) * W, yy, 1.6 * S * (0.5 + tw), 1.6 * S * (0.5 + tw), 0); ctx.fill();
+  }
+  ctx.fillStyle = '#8FBF6F';
+  ctx.fillRect(0, SURFACE - 3, W, 6);
+  ctx.fillStyle = '#6FA75A';
+  ctx.fillRect(0, SURFACE + 2, W, 4);
+}
+function drawHouse() {
+  var hx = W - 74 * S, hy = SURFACE - 4;
+  ctx.fillStyle = '#E8A9A0';
+  ctx.fillRect(hx - 34 * S, hy - 40 * S, 68 * S, 40 * S);
+  ctx.fillStyle = '#C96A5A';
+  ctx.beginPath();
+  ctx.moveTo(hx - 42 * S, hy - 38 * S); ctx.lineTo(hx, hy - 66 * S); ctx.lineTo(hx + 42 * S, hy - 38 * S);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#B3544A';
+  ctx.fillRect(hx - 9 * S, hy - 18 * S, 18 * S, 18 * S);
+  ctx.fillStyle = '#F5D98A';
+  ctx.fillRect(hx - 26 * S, hy - 28 * S, 12 * S, 12 * S);
+  ctx.fillRect(hx + 14 * S, hy - 28 * S, 12 * S, 12 * S);
+}
+function drawHook() {
+  var h = game.hook;
+  var tip = hookWorld(h);
+  var sx = tip.x, sy = pivotY + tip.y - game.camY;
+  // 绳子锚定在固定发射点（绞盘），不随镜头偏移
+  ctx.strokeStyle = '#B98A4E'; ctx.lineWidth = 2.5 * S;
+  ctx.beginPath(); ctx.moveTo(pivotX, pivotY); ctx.lineTo(sx, sy); ctx.stroke();
+  ctx.strokeStyle = '#D8A32E'; ctx.lineWidth = 4.5 * S; ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(sx, sy + 8 * S, 8 * S, Math.PI * 0.15, Math.PI * 1.1);
+  ctx.stroke();
+  ctx.lineCap = 'butt';
+  // 鼠标瞄准射线（从发射点到光标，与放钩方向一致）
+  if (mouse.active && h.state === 'swing') {
+    var gA = targetAim();
+    if (gA == null) gA = h.angle;
+    var rayLen = Math.min(420 * S, Math.hypot(mouse.x - pivotX, mouse.y - pivotY) + 40);
+    var ex = pivotX + Math.sin(gA) * rayLen;
+    var ey = pivotY + Math.cos(gA) * rayLen;
+    ctx.strokeStyle = 'rgba(255,230,120,0.75)';
+    ctx.lineWidth = 2.5 * S;
+    ctx.setLineDash([6 * S, 5 * S]);
+    ctx.beginPath(); ctx.moveTo(pivotX, pivotY); ctx.lineTo(ex, ey); ctx.stroke();
+    ctx.setLineDash([]);
+    // 光标准星
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 1.5 * S;
+    ctx.beginPath(); ctx.arc(mouse.x, mouse.y, 8 * S, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x - 12 * S, mouse.y); ctx.lineTo(mouse.x - 4 * S, mouse.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x + 4 * S, mouse.y); ctx.lineTo(mouse.x + 12 * S, mouse.y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x, mouse.y - 12 * S); ctx.lineTo(mouse.x, mouse.y - 4 * S); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(mouse.x, mouse.y + 4 * S); ctx.lineTo(mouse.x, mouse.y + 12 * S); ctx.stroke();
+  }
+  if (h.item && (h.state === 'pull')) {
+    drawItem(h.item, sx, sy + 26 * S, game.t + h.item.x);
+  }
+}
+function drawItems() {
+  var cam = game.camY;
+  var list = game.items.slice();
+  list.sort(function (a, b) { return a.y - b.y; });
+  for (var i = 0; i < list.length; i++) {
+    var it = list[i];
+    if (it.gone) continue;
+    var sx = it.x, sy = pivotY + it.y - cam;
+    if (sy < -40 || sy > H + 40) continue;
+    drawItem(it, sx, sy, game.t + it.t);
+  }
+}
+
+// 一二的信号：地底一束光束 + 屏幕顶部跳动的"一二在下面 ↓"
+function drawYiyiSignal() {
+  var yiyi = null;
+  for (var i = 0; i < game.items.length; i++) {
+    if (game.items[i].type === 'yiyi' && !game.items[i].gone) { yiyi = game.items[i]; break; }
+  }
+  if (!yiyi) return;
+  var x = yiyi.x;
+  var sy = pivotY + yiyi.y - game.camY;
+  var pulse = 0.5 + 0.5 * Math.sin(game.t * 2.4);
+  // 从一二向上贯穿矿洞的光柱
+  var topY = SURFACE;
+  var botY = Math.min(sy, H + 20);
+  if (botY < topY) botY = topY;
+  var grad = ctx.createLinearGradient(0, topY, 0, botY);
+  grad.addColorStop(0, 'rgba(255,230,150,0)');
+  grad.addColorStop(1, 'rgba(255,228,120,' + (0.14 + pulse * 0.12).toFixed(3) + ')');
+  ctx.fillStyle = grad;
+  ctx.fillRect(x - 32 * S, topY, 64 * S, botY - topY);
+  // 光柱中心亮线
+  var cg = ctx.createLinearGradient(0, topY, 0, botY);
+  cg.addColorStop(0, 'rgba(255,245,200,0)');
+  cg.addColorStop(1, 'rgba(255,245,200,' + (0.16 + pulse * 0.14).toFixed(3) + ')');
+  ctx.fillStyle = cg;
+  ctx.fillRect(x - 9 * S, topY, 18 * S, botY - topY);
+  // 一二位置的光晕（相机到底后看到）
+  if (sy > SURFACE - 80 && sy < H + 40) {
+    ctx.fillStyle = 'rgba(255,225,130,' + (0.16 + pulse * 0.16).toFixed(3) + ')';
+    ellipse(x, Math.min(sy, H - 20), 70 * S, 30 * S, 0); ctx.fill();
+  }
+  // 还没看到一二时：屏幕顶部弹跳提示
+  if (sy > H) {
+    var bounce = Math.abs(Math.sin(game.t * 3)) * 12 * S;
+    var ay = SURFACE + 12 * S + bounce;
+    ctx.fillStyle = 'rgba(255,225,130,' + (0.25 + pulse * 0.35).toFixed(3) + ')';
+    // 箭头
+    ctx.beginPath();
+    ctx.moveTo(x, ay + 16 * S);
+    ctx.lineTo(x - 12 * S, ay);
+    ctx.lineTo(x + 12 * S, ay);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = 'rgba(255,245,200,0.95)';
+    rr(x - 66 * S, ay - 26 * S, 132 * S, 22 * S, 11 * S); ctx.fill();
+    ctx.fillStyle = '#7A3A2A';
+    text('一二在这下面！↓', x, ay - 15 * S, 13 * S, '#7A3A2A', 'center', 'bold');
+  }
+}
+function drawWinchAndChar() {
+  // 布布站在发射钩锁的绞盘前（正中心）
+  drawSpriteChar(0, pivotX, charY, 1.05, game.t, 'normal');
+  // 绞盘：在布布身前的地面上，钩子从这里发射
+  ctx.fillStyle = '#A9713C'; ctx.strokeStyle = '#7A4A1E'; ctx.lineWidth = 2 * S;
+  rr(pivotX - 22 * S, SURFACE - 4, 44 * S, 18 * S, 7 * S); ctx.fill(); ctx.stroke();
+  ellipse(pivotX, SURFACE + 3, 12 * S, 8 * S, 0); ctx.fillStyle = '#C98A4E'; ctx.fill();
+  // 换人时的小爱心特效
+  if (game.flAnim) {
+    drawAnim('yier_love', game.flAnim.x, game.flAnim.y, game.flAnim.w, game.flAnim.w * (181 / 168), game.t, 8);
+  }
+  if (game.bubbleT > 0) {
+    var bw = Math.min(210 * S, W * 0.6);
+    var bx = pivotX + 60 * S, by = charY - 128 * S;
+    ctx.fillStyle = 'rgba(255,255,255,0.95)';
+    ctx.strokeStyle = 'rgba(0,0,0,0.15)'; ctx.lineWidth = 2;
+    rr(bx - bw / 2, by, bw, 40 * S, 16 * S); ctx.fill(); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(bx - 12 * S, by + 38 * S); ctx.lineTo(bx, by + 52 * S); ctx.lineTo(bx + 12 * S, by + 38 * S);
+    ctx.closePath(); ctx.fill();
+    text(game.bubble, bx, by + 20 * S, 12.5 * S, '#4A3A3A');
+  }
+}
+
+/* ================= HUD & 按钮 ================= */
+var UI = { main: null, sw: null, left: null, right: null, pause: null, sound: null };
+
+function drawHUD() {
+  var sc = Math.min(W / 2 - 40, 190);
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  rr(W / 2 - sc / 2, 10, sc, 44, 22); ctx.fill();
+  ctx.fillStyle = '#F5C518'; ctx.strokeStyle = '#C8861A'; ctx.lineWidth = 2;
+  ellipse(W / 2 - sc / 2 + 24, 32, 11, 11, 0); ctx.fill(); ctx.stroke();
+  text(String(game.score), W / 2 + 6, 32, 21 * S, '#fff', 'center', 'bold');
+  var L = LEVELS[game.level];
+  text(L.target > 0 ? '目标 ' + L.target : '目标：找到一二！', W / 2, 56, 12 * S, 'rgba(255,255,255,0.9)', 'center');
+
+  var bw = Math.min(W * 0.5, 190);
+  var frac = clamp(game.time / LEVELS[game.level].time, 0, 1);
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  rr(W / 2 - bw / 2, 66, bw, 10, 5); ctx.fill();
+  ctx.fillStyle = frac > 0.35 ? '#7CE07C' : '#FF7A7A';
+  if (frac > 0) { rr(W / 2 - bw / 2, 66, bw * frac, 10, 5); ctx.fill(); }
+
+  for (var i = 0; i < game.lives; i++) {
+    var hx = 22 + i * 26 * S, hy = 20;
+    heartPath(hx, hy, 9 * S); ctx.fillStyle = '#FF5A76'; ctx.fill();
+  }
+
+  var my = pivotY + 20, mh = H - pivotY - 130;
+  if (mh > 40) {
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    rr(W - 12, my, 6, mh, 3); ctx.fill();
+    var L2 = LEVELS[game.level];
+    var hookY = game.hook ? game.hook.len : 0;
+    var marker = my + (hookY / L2.depth) * mh;
+    ctx.fillStyle = '#FFD75E';
+    ellipse(W - 9, marker, 5, 5, 0); ctx.fill();
+    // 一二在深度尺上的信号标记：一二的脸 + 名字
+    var yf = (L2.depth - 260) / L2.depth;
+    var ym = my + yf * mh;
+    var yp = 0.5 + 0.5 * Math.sin(game.t * 3);
+    ctx.strokeStyle = 'rgba(255,226,130,' + (0.35 + yp * 0.45).toFixed(3) + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(W - 12, ym); ctx.lineTo(W - 36 * S, ym); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,226,130,' + (0.22 + yp * 0.2).toFixed(3) + ')';
+    ellipse(W - 48 * S, ym, 24 * S, 20 * S, 0); ctx.fill();
+    drawAnim('yier_idle', W - 48 * S - 20 * S, ym - 21 * S, 40 * S, 40 * S * (181 / 168), 0, 8);
+    text('一二', W - 48 * S, ym + 26 * S, 10 * S, '#FFD75E', 'center', 'bold');
+    // 没到最后一层时补一句"还在下面"
+    if (game.level !== 3) {
+      text('↓', W - 48 * S, ym + 38 * S, 12 * S, 'rgba(255,255,255,0.8)', 'center', 'bold');
+    }
+  }
+  drawButtons();
+}
+function btnMain() { return { type: 'circle', x: W / 2, y: H - 74 * S, r: 46 * S }; }
+function btnLeft() { return { type: 'rect', x: 16, y: H - 108 * S, w: 76 * S, h: 84 * S }; }
+function btnRight() { return { type: 'rect', x: W - 16 - 76 * S, y: H - 108 * S, w: 76 * S, h: 84 * S }; }
+function btnPause() { return { type: 'rect', x: 10, y: 10, w: 44, h: 44 }; }
+function btnSound() { return { type: 'rect', x: W - 54, y: 10, w: 44, h: 44 }; }
+
+function drawButtons() {
+  var h = game.hook;
+  var m = btnMain();
+  var pullingRock = h && h.state === 'pull' && h.item && h.item.type === 'rock';
+  var mainLabel = pullingRock ? '松开' : '放钩';
+  var pulse = pullingRock ? 1 + Math.sin(game.t * 10) * 0.05 : 1;
+
+  ctx.save();
+  ctx.translate(m.x, m.y);
+  ctx.scale(pulse, pulse);
+  var g = ctx.createRadialGradient(0, -18 * S, 10, 0, 0, m.r);
+  g.addColorStop(0, pullingRock ? '#FF9A7A' : '#FFC85E');
+  g.addColorStop(1, pullingRock ? '#E2574C' : '#F0A92E');
+  ctx.fillStyle = g; ctx.strokeStyle = 'rgba(120,60,10,0.5)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(0, 0, m.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = 'rgba(255,255,255,0.95)';
+  text(mainLabel, 0, -4 * S, 22 * S, '#fff', 'center', 'bold', 'rgba(120,60,10,0.6)');
+  text('鼠标左键/空格', 0, 22 * S, 9 * S, 'rgba(255,255,255,0.8)', 'center');
+  ctx.restore();
+  UI.main = m;
+
+  var l = btnLeft(), r = btnRight();
+  drawSteerBtn(l, '◀', input.left, '往左摆');
+  drawSteerBtn(r, '▶', input.right, '往右摆');
+  UI.left = l; UI.right = r;
+
+  var p = btnPause();
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  rr(p.x, p.y, p.w, p.h, 12); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(p.x + 15, p.y + 13, 5, 18);
+  ctx.fillRect(p.x + 25, p.y + 13, 5, 18);
+  UI.pause = p;
+
+  var sd = btnSound();
+  ctx.fillStyle = 'rgba(0,0,0,0.28)';
+  rr(sd.x, sd.y, sd.w, sd.h, 12); ctx.fill();
+  text(audio.on ? '🔊' : '🔇', sd.x + sd.w / 2, sd.y + sd.h / 2, 20, '#fff');
+  UI.sound = sd;
+}
+function drawSteerBtn(b, arrow, active, hint) {
+  ctx.fillStyle = active ? 'rgba(90,130,220,0.85)' : 'rgba(60,80,120,0.6)';
+  ctx.strokeStyle = 'rgba(255,255,255,0.4)'; ctx.lineWidth = 2;
+  rr(b.x, b.y, b.w, b.h, 18); ctx.fill(); ctx.stroke();
+  text(arrow, b.x + b.w / 2, b.y + b.h / 2 - 6 * S, 30 * S, '#fff', 'center', 'bold');
+  text(hint, b.x + b.w / 2, b.y + b.h / 2 + 22 * S, 9 * S, 'rgba(255,255,255,0.8)', 'center');
+}
+function hitR(pt, b) {
+  if (b.type === 'circle') return Math.hypot(pt.x - b.x, pt.y - b.y) <= b.r;
+  return pt.x >= b.x && pt.x <= b.x + b.w && pt.y >= b.y && pt.y <= b.y + b.h;
+}
+
+/* ================= 场景绘制 ================= */
+function drawSceneBg() {
+  drawSky();
+  drawHouse();
+  drawMine(game.camY);
+  drawItems();
+  drawYiyiSignal();
+  drawHook();
+  drawWinchAndChar();
+}
+
+function drawMenu() {
+  drawSky();
+  drawHouse();
+  drawMine(game.camY);
+  drawItems();
+  drawHook();
+  ctx.fillStyle = 'rgba(255,255,255,0.32)';
+  ctx.fillRect(0, 0, W, H);
+  text('一二布布', W / 2, H * 0.1, 42 * S, '#E2574C', 'center', 'bold', '#fff');
+  text('找回一二', W / 2, H * 0.1 + 42 * S, 20 * S, '#C8861A', 'center', 'bold', '#fff');
+  // 剧情：布布弄丢了一二
+  var story = '布布弄丢了一二！\n一二掉进了地底深处……\n帮布布把一二找回来吧！';
+  var lines = story.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    text(lines[i], W / 2, H * 0.26 + i * 27 * S, 15 * S, '#4A3A3A', 'center', 'bold');
+  }
+  // 布布在地面发射点（绞盘处）
+  drawSpriteChar(0, pivotX, charY, 1.15, game.t, 'normal');
+  ctx.fillStyle = '#A9713C'; ctx.strokeStyle = '#7A4A1E'; ctx.lineWidth = 2 * S;
+  rr(pivotX - 22 * S, SURFACE - 4, 44 * S, 18 * S, 7 * S); ctx.fill(); ctx.stroke();
+  // 一二在下面：脸图标 + 大号提示
+  var yx = W / 2, yy = H * 0.58;
+  var bounce = Math.abs(Math.sin(game.t * 2.5)) * 8 * S;
+  drawAnim('yier_idle', yx - 34 * S, yy - 34 * S + bounce, 68 * S, 68 * S * (181 / 168), 0, 8);
+  ctx.fillStyle = 'rgba(255,225,130,0.35)';
+  ellipse(yx, yy + 4 * S, 60 * S, 26 * S, 0); ctx.fill();
+  ctx.fillStyle = '#E2574C';
+  ctx.beginPath();
+  ctx.moveTo(yx, yy + 52 * S + bounce);
+  ctx.lineTo(yx - 11 * S, yy + 36 * S + bounce);
+  ctx.lineTo(yx + 11 * S, yy + 36 * S + bounce);
+  ctx.closePath(); ctx.fill();
+  text('一二就在地底最深处', yx, yy - 44 * S + bounce, 15 * S, '#7A3A2A', 'center', 'bold');
+  text('往下挖就能找到它！', yx, yy + 74 * S + bounce, 13 * S, '#7A5A4A', 'center');
+  text('电脑：鼠标瞄准，左键放钩 | 手机：◀ ▶ 摆，▼ 放', W / 2, H * 0.74, 12.5 * S, '#7A5A4A', 'center');
+  var b = btnStart();
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  ctx.scale(1 + Math.sin(game.t * 3) * 0.02, 1 + Math.sin(game.t * 3) * 0.02);
+  var g = ctx.createRadialGradient(0, -20, 10, 0, 0, b.r);
+  g.addColorStop(0, '#FFE08A'); g.addColorStop(1, '#F5A623');
+  ctx.fillStyle = g; ctx.strokeStyle = 'rgba(120,60,10,0.5)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  text('开始', 0, -4 * S, 26 * S, '#fff', 'center', 'bold', 'rgba(120,60,10,0.6)');
+  text('寻找一二', 0, 22 * S, 11 * S, 'rgba(255,255,255,0.9)', 'center');
+  ctx.restore();
+  UI.start = b;
+  UI.pause = null; UI.sound = null; UI.main = null; UI.sw = null; UI.left = null; UI.right = null;
+}
+function btnStart() { return { type: 'circle', x: W / 2, y: H * 0.88, r: 52 * S }; }
+
+function drawBanner() {
+  var a = clamp(game.bannerT, 0, 1);
+  ctx.fillStyle = 'rgba(20,16,40,' + (0.45 * a) + ')';
+  ctx.fillRect(0, 0, W, H);
+  var L = LEVELS[game.level];
+  text(L.title, W / 2, H * 0.22, 30 * S, '#FFD75E', 'center', 'bold');
+  text(L.story, W / 2, H * 0.22 + 46 * S, 15 * S, '#fff', 'center');
+  text('点击继续', W / 2, H * 0.22 + 90 * S, 12 * S, 'rgba(255,255,255,0.7)', 'center');
+  drawAnim('duo_heart', W / 2 + 50 * S, H * 0.22 + 70 * S, 110 * S, 110 * S * (181 / 168), game.t, 8);
+}
+
+function drawOverlay(title, body, btnLabel, mood) {
+  ctx.fillStyle = 'rgba(20,16,40,0.72)';
+  ctx.fillRect(0, 0, W, H);
+  text(title, W / 2, H * 0.16, 32 * S, '#FFD75E', 'center', 'bold');
+  var lines = body.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    text(lines[i], W / 2, H * 0.16 + 38 * S + i * 25 * S, 15 * S, '#fff', 'center');
+  }
+  if (mood === 'sad') {
+    drawSpriteChar(0, W / 2, H * 0.48, 1.3, game.t, 'sad');
+  } else if (mood === 'happy') {
+    drawSpriteChar(0, W / 2, H * 0.48, 1.3, game.t, 'normal');
+  }
+  var b = btnOverlay();
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  var g = ctx.createRadialGradient(0, -16, 8, 0, 0, b.r);
+  g.addColorStop(0, '#9BE39B'); g.addColorStop(1, '#5CB85C');
+  ctx.fillStyle = g; ctx.strokeStyle = 'rgba(20,70,20,0.5)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  text(btnLabel, 0, 0, 22 * S, '#fff', 'center', 'bold', 'rgba(20,70,20,0.6)');
+  ctx.restore();
+  UI.overlay = b;
+  UI.pause = null; UI.sound = null; UI.main = null; UI.sw = null; UI.left = null; UI.right = null;
+}
+function btnOverlay() { return { type: 'circle', x: W / 2, y: H * 0.8, r: 48 * S }; }
+
+function drawWin() {
+  drawSky();
+  drawHouse();
+  drawMine(game.camY);
+  drawItems();
+  drawHook();
+  ctx.fillStyle = 'rgba(255,200,120,0.22)';
+  ctx.fillRect(0, 0, W, H);
+  text('找到一二啦！', W / 2, H * 0.08, 36 * S, '#E2574C', 'center', 'bold', '#fff');
+  text('一二和布布永远是最好的朋友 ♥', W / 2, H * 0.08 + 40 * S, 16 * S, '#7A5A4A', 'center');
+  // 一二布布拥抱（真实同框帧）
+  var w2 = Math.min(W * 0.72, 260 * S);
+  drawAnim('duo_hug', W / 2 - w2 / 2, H * 0.3 - w2 * 0.35, w2, w2 * (181 / 168), game.t, 8);
+  drawAnim('duo_heart', W / 2 - 60 * S, H * 0.3 - w2 * 0.55, 110 * S, 110 * S * (181 / 168), game.t + 0.3, 8);
+  var b = btnOverlay(); b.y = H * 0.84;
+  ctx.save();
+  ctx.translate(b.x, b.y);
+  var g = ctx.createRadialGradient(0, -16, 8, 0, 0, b.r);
+  g.addColorStop(0, '#FFE08A'); g.addColorStop(1, '#F5A623');
+  ctx.fillStyle = g; ctx.strokeStyle = 'rgba(120,60,10,0.5)'; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(0, 0, b.r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  text('再玩一次', 0, 0, 20 * S, '#fff', 'center', 'bold', 'rgba(120,60,10,0.6)');
+  ctx.restore();
+  UI.overlay = b;
+  UI.pause = null; UI.sound = null; UI.main = null; UI.sw = null; UI.left = null; UI.right = null;
+}
+
+/* ================= 逻辑更新 ================= */
+function updatePlay(dt) {
+  game.t += dt;
+  var h = game.hook;
+
+  for (var i = 0; i < game.items.length; i++) {
+    var it = game.items[i];
+    if (it.fall && !it.gone) {
+      it.vy += 900 * dt;
+      it.y += it.vy * dt;
+      if (it.y > LEVELS[game.level].depth + 300) it.gone = true;
+    }
+  }
+
+  if (h.state === 'swing') {
+    // 经典黄金矿工鼠标操作：移动鼠标 → 钩子跟随鼠标方向；左键点击放下
+    var MAX = 0.92;
+    var ta = targetAim();
+    if (ta != null) {
+      h.angle = lerp(h.angle, ta, Math.min(1, dt * 25));
+    } else {
+      var dir = (input.right ? 1 : 0) - (input.left ? 1 : 0);
+      if (dir !== 0) {
+        h.angle += dir * 1.7 * dt;
+        h.angle = clamp(h.angle, -MAX, MAX);
+      } else {
+        var auto = Math.sin(game.t * 1.2) * MAX;
+        h.angle = lerp(h.angle, auto, Math.min(1, dt * 1.6));
+      }
+    }
+  } else if (h.state === 'drop') {
+    var sp = charDropSpeed();
+    h.len += sp * dt;
+    var tip = hookWorld(h);
+    var maxL = LEVELS[game.level].depth + 40;
+    if (h.len >= maxL) { h.state = 'pull'; h.item = null; }
+    for (var k = 0; k < game.items.length; k++) {
+      var it2 = game.items[k];
+      if (it2.gone || it2.fall) continue;
+      var dx = tip.x - it2.x, dy = tip.y - it2.y;
+      if (Math.hypot(dx, dy) < it2.r + 12) {
+        h.item = it2; h.state = 'pull';
+        if (it2.type === 'rock') sfx('sfx_rock', 0.5);
+        else if (it2.type === 'yiyi') sfx('sfx_grab', 0.7);
+        else sfx('sfx_grab', 0.7);
+        break;
+      }
+    }
+  } else if (h.state === 'pull') {
+    var weight = h.item ? ITEM_W[h.item.type] : 1;
+    var speed = charPullBase() / weight;
+    h.len -= speed * dt;
+    if (h.len <= 0) {
+      h.len = 0;
+      collect(h.item);
+      h.item = null;
+      h.state = 'swing';
+    }
+  }
+
+  var L = LEVELS[game.level];
+  var targetCam = clamp(hookWorld(h).y - (H - pivotY) * 0.55, 0, game.maxCam);
+  game.camY = lerp(game.camY, targetCam, Math.min(1, dt * 6));
+
+  game.time -= dt;
+  if (game.time <= 0) {
+    game.time = 0;
+    endLevel(false);
+    return;
+  }
+
+  for (var f = game.floaters.length - 1; f >= 0; f--) {
+    game.floaters[f].t += dt;
+    if (game.floaters[f].t > game.floaters[f].life) game.floaters.splice(f, 1);
+  }
+  for (var p = game.parts.length - 1; p >= 0; p--) {
+    var pt = game.parts[p];
+    pt.t += dt; pt.vy += 260 * dt; pt.x += pt.vx * dt; pt.y += pt.vy * dt;
+    if (pt.t > pt.life) game.parts.splice(p, 1);
+  }
+  if (game.flAnim) {
+    game.flAnim.t += dt;
+    if (game.flAnim.t > game.flAnim.ttl) game.flAnim = null;
+  }
+
+  if (game.bubbleT > 0) game.bubbleT -= dt;
+  if (game.bannerT > 0) game.bannerT -= dt;
+
+  // 一二在洞底的碎碎念
+  if (game.level === 3) {
+    game.yiyiT += dt;
+    if (game.yiyiT > 4.5) {
+      game.yiyiT = 0;
+      var msgs = ['布布，我在这里~', '呜呜，快把我勾上去~', '我在洞里等你哦~', '星星好亮，是布布来了吗~'];
+      game.yiyiBubble = msgs[Math.floor(Math.random() * msgs.length)];
+      game.yiyiBubbleT = 3.2;
+    }
+    if (game.yiyiBubbleT > 0) game.yiyiBubbleT -= dt;
+  }
+}
+
+function collect(it) {
+  if (!it) return;
+  if (it.type === 'yiyi') {
+    sfx('sfx_found', 0.8);
+    burst(pivotX, pivotY, '#FF6A88', 30, 'heart');
+    burst(pivotX, pivotY, '#F5B22E', 24, 'star');
+    game.scene = 'win';
+    return;
+  }
+  it.gone = true;
+  var v = ITEM_VAL[it.type];
+  if (it.type === 'heart') {
+    if (game.lives < 5) game.lives++;
+    sfx('sfx_heart', 0.7);
+    game.flAnim = { pack: 'yier_love', x: pivotX - 55 * S, y: pivotY - 70 * S, w: 110 * S, t: 0, ttl: 1.4 };
+    addFloater(pivotX, pivotY - 40 * S, '+1 体力', '#FF6A88');
+  } else if (it.type === 'rock') {
+    sfx('sfx_rock', 0.4);
+  } else {
+    game.score += v;
+    if (it.type === 'coin') sfx('sfx_coin', 0.6);
+    else if (it.type === 'diamond') { sfx('sfx_gem', 0.6); burst(pivotX, pivotY, '#5EDCD0', 12, 'dot'); }
+    else sfx('sfx_toy', 0.6);
+    addFloater(pivotX, pivotY - 40 * S, '+' + v, '#FFD75E');
+    var L = LEVELS[game.level];
+    if (L.target > 0 && game.score >= L.target) {
+      endLevel(true);
+      return;
+    }
+  }
+}
+
+function endLevel(ok) {
+  if (game.scene !== 'play') return;
+  if (ok) {
+    sfx('sfx_clear', 0.8);
+    if (game.level === LEVELS.length - 1) return;
+    game.scene = 'clear';
+  } else {
+    sfx('sfx_fail', 0.7);
+    game.lives--;
+    game.failReason = '时间到啦！';
+    if (game.lives <= 0) game.scene = 'gameover';
+    else game.scene = 'fail';
+  }
+}
+
+function drawFloaters() {
+  for (var i = 0; i < game.floaters.length; i++) {
+    var f = game.floaters[i];
+    var a = 1 - f.t / f.life;
+    text(f.txt, f.x, f.y - f.t * 40, 17 * S, f.color, 'center', 'bold');
+  }
+  for (var p = 0; p < game.parts.length; p++) {
+    var pt = game.parts[p];
+    var aa = 1 - pt.t / pt.life;
+    ctx.globalAlpha = aa;
+    if (pt.type === 'heart') { heartPath(pt.x, pt.y, 7 * S); ctx.fillStyle = pt.color; ctx.fill(); }
+    else if (pt.type === 'star') { starPath(pt.x, pt.y, 6 * S, 2.6 * S, 5); ctx.fillStyle = pt.color; ctx.fill(); }
+    else { ctx.fillStyle = pt.color; ellipse(pt.x, pt.y, 3.5 * S, 3.5 * S, 0); ctx.fill(); }
+    ctx.globalAlpha = 1;
+  }
+}
+
+/* ================= 主循环 ================= */
+var lastT = Date.now();
+function frame() {
+  var dt = Math.min(0.05, (Date.now() - lastT) / 1000 || 0.016);
+  lastT = Date.now();
+  game.t += dt * 0.6;
+
+  ctx.clearRect(0, 0, W, H);
+
+  if (game.scene === 'play') {
+    if (!game.paused) updatePlay(dt);
+    drawSceneBg();
+    drawFloaters();
+    if (game.paused) {
+      ctx.fillStyle = 'rgba(20,16,40,0.55)';
+      ctx.fillRect(0, 0, W, H);
+      text('休息一下～', W / 2, H * 0.42, 30 * S, '#fff', 'center', 'bold');
+      text('点这里继续', W / 2, H * 0.52, 15 * S, 'rgba(255,255,255,0.8)', 'center');
+      UI.overlay = { type: 'rect', x: 0, y: 0, w: W, h: H };
+    } else {
+      drawHUD();
+      if (game.bannerT > 0) drawBanner();
+    }
+  } else if (game.scene === 'menu') {
+    drawMenu();
+  } else if (game.scene === 'clear') {
+    drawSceneBg();
+    drawOverlay('挖到啦！',
+      LEVELS[game.level].title + '\n一层的宝藏收集完成！\n一二就在更深处等着……',
+      '继续往下', 'happy');
+  } else if (game.scene === 'fail') {
+    drawSceneBg();
+    drawOverlay('差一点点……',
+      game.failReason + ' 布布有点累了……\n一二说：「休息一下，我们再去！」\n（体力还剩 ' + game.lives + ' 颗心）',
+      '再试一次', 'sad');
+  } else if (game.scene === 'gameover') {
+    drawSceneBg();
+    drawOverlay('一二的安慰',
+      '「没关系，一二会等我们的。」\n布布擦了擦眼泪，决定从头再来。',
+      '重新出发', 'sad');
+  } else if (game.scene === 'win') {
+    drawWin();
+    if (Math.random() < 0.25) burst(W / 2, H * 0.25, Math.random() < 0.5 ? '#FF6A88' : '#F5B22E', 2, Math.random() < 0.5 ? 'heart' : 'star');
+    drawFloaters();
+  }
+
+  requestAnimationFrame(frame);
+}
+
+/* ================= 输入 ================= */
+function tapAt(ev) {
+  ensureAudio();
+  var rect = canvas.getBoundingClientRect();
+  var x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  var pt = { x: x, y: y };
+
+  if (game.scene === 'menu') {
+    if (UI.start && hitR(pt, UI.start)) {
+      sfx('sfx_click', 0.7);
+      startLevel(); game.scene = 'play'; startMusic();
+    }
+    return;
+  }
+  if (game.scene === 'win' || game.scene === 'clear' || game.scene === 'fail' || game.scene === 'gameover') {
+    if (UI.overlay && hitR(pt, UI.overlay)) {
+      sfx('sfx_click', 0.7);
+      if (game.scene === 'clear') { game.level++; startLevel(); game.scene = 'play'; }
+      else if (game.scene === 'fail') { startLevel(); game.scene = 'play'; }
+      else if (game.scene === 'gameover') { game.lives = 3; game.level = 0; startLevel(); game.scene = 'play'; }
+      else { game.scene = 'menu'; }
+      startMusic();
+    }
+    return;
+  }
+  // play
+  if (game.paused) { game.paused = false; sfx('sfx_click', 0.6); return; }
+  if (UI.pause && hitR(pt, UI.pause)) { game.paused = true; sfx('sfx_click', 0.6); return; }
+  if (UI.sound && hitR(pt, UI.sound)) {
+    audio.on = !audio.on;
+    sfx('sfx_click', 0.6);
+    if (!audio.on) stopMusic(); else startMusic();
+    return;
+  }
+  if (UI.main && hitR(pt, UI.main)) {
+    var h = game.hook;
+    if (game.bannerT > 0) { game.bannerT = 0; return; }
+    if (h.state === 'swing') dropNow(h);
+    else if (h.state === 'pull' && h.item && h.item.type === 'rock') releaseRock(h);
+    return;
+  }
+  // 点击空白处 = 放钩 / 松石（黄金矿工：鼠标移到目标方向，左键点击放下）
+  var hh = game.hook;
+  if (game.bannerT > 0) { game.bannerT = 0; return; }
+  if (hh.state === 'swing') dropNow(hh);
+  else if (hh.state === 'pull' && hh.item && hh.item.type === 'rock') releaseRock(hh);
+}
+
+/* 主按钮：单击动作 */
+canvas.addEventListener('pointerdown', function (ev) {
+  ev.preventDefault();
+  var rect = canvas.getBoundingClientRect();
+  var x = ev.clientX - rect.left, y = ev.clientY - rect.top;
+  // 记录鼠标位置（瞄准）
+  if (ev.pointerType === 'mouse') { mouse.x = x; mouse.y = y; mouse.active = true; }
+  var l = btnLeft(), r = btnRight();
+  var pt = { x: x, y: y };
+  if (game.scene === 'play' && !game.paused) {
+    if (hitR(pt, l)) { ensureAudio(); input.left = true; return; }
+    if (hitR(pt, r)) { ensureAudio(); input.right = true; return; }
+  }
+  tapAt(ev);
+});
+/* 鼠标移动 = 钩子跟随瞄准 */
+canvas.addEventListener('pointermove', function (ev) {
+  if (ev.pointerType !== 'mouse') return;
+  var rect = canvas.getBoundingClientRect();
+  mouse.x = ev.clientX - rect.left;
+  mouse.y = ev.clientY - rect.top;
+  mouse.active = true;
+});
+canvas.addEventListener('pointerleave', function () { mouse.active = false; });
+window.addEventListener('pointerup', function () { input.left = false; input.right = false; });
+window.addEventListener('pointercancel', function () { input.left = false; input.right = false; });
+
+document.addEventListener('contextmenu', function (ev) { ev.preventDefault(); });
+document.addEventListener('touchmove', function (ev) { ev.preventDefault(); }, { passive: false });
+
+/* 键盘（桌面端）：←→ 摆钩，空格 放钩/松石，X/C 换人，P 暂停，M 静音 */
+window.addEventListener('keydown', function (ev) {
+  var code = ev.code;
+  ensureAudio();
+  if (code === 'ArrowLeft') input.left = true;
+  else if (code === 'ArrowRight') input.right = true;
+  else if (code === 'Space') {
+    if (game.scene !== 'play' || game.paused) return;
+    ev.preventDefault();
+    if (game.bannerT > 0) { game.bannerT = 0; return; }
+    var h = game.hook;
+    if (h.state === 'swing') dropNow(h);
+    else if (h.state === 'pull' && h.item && h.item.type === 'rock') releaseRock(h);
+  } else if (code === 'KeyP') {
+    if (game.scene === 'play') game.paused = !game.paused;
+  } else if (code === 'KeyM') {
+    audio.on = !audio.on;
+    if (!audio.on) stopMusic(); else startMusic();
+  }
+});
+window.addEventListener('keyup', function (ev) {
+  if (ev.code === 'ArrowLeft') input.left = false;
+  if (ev.code === 'ArrowRight') input.right = false;
+});
+
+/* ================= 启动 ================= */
+game.t = 0;
+layout();
+startLevel();
+game.scene = 'menu';
+requestAnimationFrame(frame);
+
+})();
+</script>
+</body>
+</html>

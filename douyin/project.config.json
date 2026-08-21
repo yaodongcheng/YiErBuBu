@@ -1,0 +1,15 @@
+{
+    "setting": {
+        "urlCheck": false,
+        "es6": true,
+        "postcss": true,
+        "minified": true,
+        "newFeature": true,
+        "autoCompile": true,
+        "compileHotReLoad": true,
+        "nativeCompile": false
+    },
+    "appid": "tt0ac27c7f94b80b3902",
+    "projectname": "一二布布寻找一二",
+    "douyinProjectType": "native"
+}
